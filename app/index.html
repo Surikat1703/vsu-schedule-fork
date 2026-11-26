@@ -452,9 +452,11 @@
     <input type="file" id="note-file-input" multiple class="hidden">
     <button id="note-attach-btn" class="secondary-btn">📎 Прикрепить файл или фото</button>
     <div class="row2">
-        <div><label>Дата</label><input type="date" id="note-date"></div>
-        <div><label>Время</label><input type="time" id="note-time"></div>
+        <div><label>От даты <span class="muted small">(локально)</span></label><input type="date" id="note-date-from"></div>
+        <div><label>До даты (сдачи)</label><input type="date" id="note-date"></div>
     </div>
+    <label>Время</label>
+    <input type="time" id="note-time">
     <label>Напомнить</label>
     <select id="note-remind">
         <option value="">Не напоминать</option>

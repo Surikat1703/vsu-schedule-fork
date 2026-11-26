@@ -33,10 +33,10 @@ const state = {
     prefill: null,         // {title, date} — автозаполнение при создании из пары
     lessonClickDate: null, // ISO дня, по которому кликнули в паре (для кнопки «на день клика»)
     // ── Локальные расширения ──
-    // ── Локальные расширения ──
     hideEmpty: localStorage.getItem('hideEmpty') === '1',
     aodMode: localStorage.getItem('aodMode') === '1',
     schedOverrides: { weekly: {}, once: {} }, // локальные правки расписания
+    noteRanges: {},        // локальные диапазоны дат заметок: client_id → 'YYYY-MM-DD' (дата «от»)
     editingSchedule: null, // { day, iso, wt } — открытый редактор дня
     noteDraftId: null,     // id заметки, к которой привязываются вложения
     noteAttachments: [],   // вложения, выбранные в открытой заметке
@@ -525,6 +525,7 @@ async function loadFromCache() {
     state.schedules[0] = await kvGet('sched0') || null;
     state.schedules[1] = await kvGet('sched1') || null;
     state.schedOverrides = (await kvGet('schedOverrides')) || { weekly: {}, once: {} };
+    state.noteRanges = (await kvGet('noteRanges')) || {};
     state.exams = await kvGet('exams') || null;
     state.meta = await kvGet('meta') || null;
     state.notes = await notesAll();
@@ -1273,20 +1274,25 @@ function renderDayTasks() {
     const monday = displayMonday();
     const d = new Date(monday); d.setUTCDate(d.getUTCDate() + dayIdx);
     const iso = isoFromUTCParts(d);
-    const list = state.notes.filter((n) => !n.deleted && n.date === iso);
+    const list = state.notes.filter((n) => noteMatchesDate(n, iso));
     if (!list.length) { box.innerHTML = ''; return; }
     list.sort((a, b) => (a.time || '99').localeCompare(b.time || '99') || (prioOf(b) - prioOf(a)));
     box.innerHTML = `<div class="section-title">📌 Задачи на ${esc(formatDateShort(iso))}</div>` + list.map((n) => {
         const done = doneFromTitle(n.title);
         const pr = prioOf(n);
+        const range = noteRangeFrom(n);
         const ac = (state.attachCounts && state.attachCounts[n.client_id]) || (noteAttachCache.has(n.client_id) ? noteAttachCache.get(n.client_id).length : 0);
+        const metaParts = [];
+        if (range) metaParts.push('📅 ' + esc(formatNoteDateRange(n)));
+        if (n.time) metaParts.push('⏰ ' + esc(n.time));
+        if (ac) metaParts.push(`<span class="attach-badge">📎 ${ac}</span>`);
         return `<div class="note-card task-card prio-${pr}${done ? ' done' : ''}" data-note="${esc(n.client_id)}">
             <button class="task-done${done ? ' is-done' : ''}" data-toggle-done="${esc(n.client_id)}" title="Отметить выполненным">${done ? '✅' : '☐'}</button>
             <div class="note-info">
                 <div class="note-title">${esc(titleWithoutPrio(titleWithoutDone(n.title)) || 'Без названия')}</div>
                 ${n.body ? `<div class="note-body">${esc(n.body)}</div>` : ''}
                 ${ac ? `<div class="attach-strip" data-attach-note="${esc(n.client_id)}"></div>` : ''}
-                <div class="note-meta">${n.time ? '⏰ ' + esc(n.time) : ''}${ac ? (n.time ? ' · ' : '') + `<span class="attach-badge">📎 ${ac}</span>` : ''}</div>
+                <div class="note-meta">${metaParts.join(' · ')}</div>
             </div></div>`;
     }).join('');
     document.querySelectorAll('#day-tasks .task-card[data-note]').forEach((el) => {
@@ -1374,9 +1380,33 @@ function dayHasLessons(iso) {
     return dayLessonsFor(wt, DAYS_FULL[wd], iso).map(parseLesson).some((l) => !l.empty);
 }
 
+function noteRangeFrom(n) {
+    if (!n || !n.client_id || !n.date) return null;
+    const from = state.noteRanges?.[n.client_id];
+    return (from && from < n.date) ? from : null;
+}
+
+function noteMatchesDate(n, iso) {
+    if (!n || n.deleted || !n.date || !iso) return false;
+    const from = noteRangeFrom(n);
+    return from ? (iso >= from && iso <= n.date) : (n.date === iso);
+}
+
+function noteOverlapsRange(n, startIso, endIso) {
+    if (!n || n.deleted || !n.date) return false;
+    const from = noteRangeFrom(n) || n.date;
+    return n.date >= startIso && from <= endIso;
+}
+
+function formatNoteDateRange(n) {
+    if (!n || !n.date) return '';
+    const from = noteRangeFrom(n);
+    return from ? `${formatDateShort(from)} — ${formatDateShort(n.date)}` : formatDateShort(n.date);
+}
+
 function notesForDate(iso) {
     return state.notes
-        .filter((n) => !n.deleted && n.date === iso)
+        .filter((n) => noteMatchesDate(n, iso))
         .sort((a, b) => (a.time || '99:99').localeCompare(b.time || '99:99'));
 }
 
@@ -1454,6 +1484,8 @@ function renderDayPanel() {
     const notes = notesForDate(iso);
     for (const n of notes) {
         const remindStr = n.remind_at ? ' · 🔔' : '';
+        const range = noteRangeFrom(n);
+        const rangeStr = range ? ` · 📅 ${esc(formatNoteDateRange(n))}` : '';
         const done = doneFromTitle(n.title);
         const ac = (state.attachCounts && state.attachCounts[n.client_id]) || (noteAttachCache.has(n.client_id) ? noteAttachCache.get(n.client_id).length : 0);
         html += `<div class="note-card${done ? ' done' : ''}" data-note="${esc(n.client_id)}">
@@ -1461,7 +1493,7 @@ function renderDayPanel() {
                 <div class="note-title">${esc(titleWithoutPrio(titleWithoutDone(n.title)) || 'Без названия')}</div>
                 ${n.body ? `<div class="note-body">${esc(n.body)}</div>` : ''}
                 ${ac ? `<div class="attach-strip" data-attach-note="${esc(n.client_id)}"></div>` : ''}
-                <div class="note-meta">${n.time ? '⏰ ' + esc(n.time) : 'Весь день'}${remindStr}${ac ? ` · <span class="attach-badge">📎 ${ac}</span>` : ''}${n.dirty ? ' · ожидает синх.' : ''}</div>
+                <div class="note-meta">${n.time ? '⏰ ' + esc(n.time) : 'Весь день'}${rangeStr}${remindStr}${ac ? ` · <span class="attach-badge">📎 ${ac}</span>` : ''}${n.dirty ? ' · ожидает синх.' : ''}</div>
             </div>
             <button class="task-done${done ? ' is-done' : ''}" data-toggle-done="${esc(n.client_id)}" title="Отметить выполненным">${done ? '✅' : '☐'}</button>
         </div>`;
@@ -1902,6 +1934,7 @@ async function openNoteModal(note) {
     $('note-modal-title').textContent = note ? 'Заметка' : (pre ? 'Новая задача' : 'Новая заметка');
     $('note-title').value = titleWithoutPrio(titleWithoutDone(baseTitle));
     $('note-body').value = note?.body || (pre ? (pre.body || '') : '');
+    $('note-date-from').value = (note && noteRangeFrom(note)) || (pre && pre.dateFrom) || '';
     $('note-date').value = note?.date || (pre && pre.date) || state.calSelected || isoFromLocalParts(new Date());
     $('note-time').value = note?.time || (pre && pre.time ? pre.time : '');
     $('note-delete-btn').classList.toggle('hidden', !note);
@@ -1947,10 +1980,12 @@ function updateRemindHint() {
 }
 
 async function saveNote() {
+    const dateFrom = $('note-date-from').value;
     const date = $('note-date').value;
     const title = $('note-title').value.trim();
     const body = $('note-body').value.trim();
-    if (!date) { toast('Укажи дату'); return; }
+    if (!date) { toast('Укажи дату сдачи'); return; }
+    if (dateFrom && dateFrom > date) { toast('Дата «от» не может быть позже даты сдачи'); return; }
     if (!title && !body) { toast('Пустая заметка'); return; }
 
     let remind_at = null;
@@ -1977,6 +2012,11 @@ async function saveNote() {
     const idx = state.notes.findIndex((n) => n.client_id === note.client_id);
     if (idx >= 0) state.notes[idx] = note; else state.notes.push(note);
     await notePut(note);
+
+    if (!state.noteRanges) state.noteRanges = {};
+    if (dateFrom && dateFrom < date) state.noteRanges[noteId] = dateFrom;
+    else delete state.noteRanges[noteId];
+    await kvSet('noteRanges', state.noteRanges);
 
     // Вложения: удалённые убираем, новые сохраняем вместе с заметкой.
     for (const id of state.removedAttachments) await fileDelete(id);
@@ -2019,6 +2059,10 @@ async function deleteNote() {
     n.updated_at = Date.now();
     n.dirty = true;
     await notePut(n);
+    if (state.noteRanges && state.noteRanges[n.client_id]) {
+        delete state.noteRanges[n.client_id];
+        await kvSet('noteRanges', state.noteRanges);
+    }
     await filesDeleteForNote(n.client_id);
     await loadAttachCounts();
     closeModals();
@@ -3365,8 +3409,8 @@ function renderTasks() {
     const weekSunD = new Date(mondayD); weekSunD.setUTCDate(weekSunD.getUTCDate() + 6);
     const weekSun = isoFromUTCParts(weekSunD);
     let list = state.notes.filter((n) => !n.deleted);
-    if (state.tasksFilter === 'today') list = list.filter((n) => n.date === todayIso);
-    else if (state.tasksFilter === 'week') list = list.filter((n) => n.date && n.date >= weekMon && n.date <= weekSun);
+    if (state.tasksFilter === 'today') list = list.filter((n) => noteMatchesDate(n, todayIso));
+    else if (state.tasksFilter === 'week') list = list.filter((n) => noteOverlapsRange(n, weekMon, weekSun));
     if (state.tasksPrio) list = list.filter((n) => prioOf(n) === state.tasksPrio);
     if (state.tasksDone === 'done') list = list.filter((n) => doneFromTitle(n.title));
     else if (state.tasksDone === 'undone') list = list.filter((n) => !doneFromTitle(n.title));
@@ -3381,7 +3425,7 @@ function renderTasks() {
         const pr = prioOf(n);
         const done = doneFromTitle(n.title);
         const overdue = n.date && n.date < todayIso && !done;
-        const inWeek = n.date >= weekMon && n.date <= weekSun;
+        const inWeek = noteOverlapsRange(n, weekMon, weekSun);
         const ac = (state.attachCounts && state.attachCounts[n.client_id]) || (noteAttachCache.has(n.client_id) ? noteAttachCache.get(n.client_id).length : 0);
         return `<div class="note-card task-card prio-${pr}${done ? ' done' : ''}" data-note="${esc(n.client_id)}">
             <button class="task-done${done ? ' is-done' : ''}" data-toggle-done="${esc(n.client_id)}" title="Отметить выполненным">${done ? '✅' : '☐'}</button>
@@ -3389,7 +3433,7 @@ function renderTasks() {
                 <div class="note-title">${esc(titleWithoutPrio(titleWithoutDone(n.title)) || 'Без названия')}</div>
                 ${n.body ? `<div class="note-body">${esc(n.body)}</div>` : ''}
                 ${ac ? `<div class="attach-strip" data-attach-note="${esc(n.client_id)}"></div>` : ''}
-                <div class="note-meta">${n.date ? '📅 ' + esc(formatDateShort(n.date)) : ''} ${n.time ? '· ⏰ ' + esc(n.time) : ''}${ac ? ` · <span class="attach-badge">📎 ${ac}</span>` : ''}${inWeek ? ' · <span class="week-tag">эта неделя</span>' : ''}${overdue ? ' · <b class="overdue">просрочено</b>' : ''}${n.dirty ? ' · ожидает синх.' : ''}</div>
+                <div class="note-meta">${n.date ? '📅 ' + esc(formatNoteDateRange(n)) : ''} ${n.time ? '· ⏰ ' + esc(n.time) : ''}${ac ? ` · <span class="attach-badge">📎 ${ac}</span>` : ''}${inWeek ? ' · <span class="week-tag">эта неделя</span>' : ''}${overdue ? ' · <b class="overdue">просрочено</b>' : ''}${n.dirty ? ' · ожидает синх.' : ''}</div>
             </div>
         </div>`;
     }).join('');
