@@ -6,8 +6,10 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
 import android.graphics.BitmapFactory;
@@ -72,10 +74,9 @@ public class ClassTimerService extends Service {
     public static final String ACTION_ALARM = "com.personal.vsu.schedule.ACTION_TIMER_ALARM";
 
     private static final int ALARM_REQUEST_CODE = 43;
-    private static final long TICK_ACTIVE_MS = 1_000L;
+    /** Проверяем расписание раз в 15 с при включённом экране, а notify шлём только при смене минуты/состояния. */
+    private static final long TICK_ACTIVE_MS = 15_000L;
     private static final long TICK_IDLE_MS = 60_000L;
-    /** Не чаще раза в секунду: капсула островка обновляется посекундно. */
-    private static final long MIN_ISLAND_POST_GAP_MS = 750L;
     private static final int START_MODE_ONLY_IN_CLASS = -1;
 
     private static final String[] DAYS_FULL = {
@@ -87,23 +88,55 @@ public class ClassTimerService extends Service {
     private final Handler handler = new Handler(Looper.getMainLooper());
 
     private String lastIslandKey = null;
+    private String lastIslandCapsule = null;
     /** null — состояние неизвестно (например, после перезапуска процесса). */
     private Boolean islandVisible = null;
-    private long lastIslandPostAt = 0;
     private long scheduledAlarmAt = 0;
     private long lastScheduleCheckAt = 0;
     private String lastScheduleKey = "";
     private int lastStateKind = ScheduleState.IDLE;
-    private PowerManager.WakeLock wakeLock;
+    private boolean screenReceiverRegistered = false;
+
+    private final BroadcastReceiver screenReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (intent == null) return;
+            String action = intent.getAction();
+            if (Intent.ACTION_SCREEN_OFF.equals(action)) {
+                handler.removeCallbacks(tickerRunnable);
+            } else if (Intent.ACTION_SCREEN_ON.equals(action) || Intent.ACTION_USER_PRESENT.equals(action)) {
+                refresh(true);
+                scheduleTicker();
+            }
+        }
+    };
 
     private final Runnable tickerRunnable = new Runnable() {
         @Override
         public void run() {
+            if (!isScreenInteractive()) {
+                return;
+            }
             refresh(false);
-            long delay = lastStateKind == ScheduleState.IDLE ? TICK_IDLE_MS : TICK_ACTIVE_MS;
-            handler.postDelayed(this, delay);
+            scheduleTicker();
         }
     };
+
+    private boolean isScreenInteractive() {
+        PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+        if (pm == null) return true;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT_WATCH) {
+            return pm.isInteractive();
+        }
+        return pm.isScreenOn();
+    }
+
+    private void scheduleTicker() {
+        handler.removeCallbacks(tickerRunnable);
+        if (!isScreenInteractive()) return;
+        long delay = lastStateKind == ScheduleState.IDLE ? TICK_IDLE_MS : TICK_ACTIVE_MS;
+        handler.postDelayed(tickerRunnable, delay);
+    }
 
     public static void startOrUpdate(Context context) {
         Intent intent = new Intent(context, ClassTimerService.class);
@@ -145,6 +178,7 @@ public class ClassTimerService extends Service {
     public void onCreate() {
         super.onCreate();
         createNotificationChannels();
+        registerScreenReceiver();
     }
 
     @Override
@@ -160,17 +194,43 @@ public class ClassTimerService extends Service {
 
         startInForeground();
         refresh(true);
-        handler.removeCallbacks(tickerRunnable);
-        handler.postDelayed(tickerRunnable,
-                lastStateKind == ScheduleState.IDLE ? TICK_IDLE_MS : TICK_ACTIVE_MS);
+        scheduleTicker();
         return START_STICKY;
     }
 
     @Override
     public void onDestroy() {
         handler.removeCallbacks(tickerRunnable);
-        releaseWakeLock();
+        unregisterScreenReceiver();
         super.onDestroy();
+    }
+
+    private void registerScreenReceiver() {
+        if (screenReceiverRegistered) return;
+        try {
+            IntentFilter filter = new IntentFilter();
+            filter.addAction(Intent.ACTION_SCREEN_ON);
+            filter.addAction(Intent.ACTION_SCREEN_OFF);
+            filter.addAction(Intent.ACTION_USER_PRESENT);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(screenReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                registerReceiver(screenReceiver, filter);
+            }
+            screenReceiverRegistered = true;
+        } catch (Exception e) {
+            Log.w(TAG, "Failed to register screen receiver", e);
+        }
+    }
+
+    private void unregisterScreenReceiver() {
+        if (!screenReceiverRegistered) return;
+        try {
+            unregisterReceiver(screenReceiver);
+        } catch (Exception ignored) {
+        } finally {
+            screenReceiverRegistered = false;
+        }
     }
 
     @Nullable
@@ -328,17 +388,19 @@ public class ClassTimerService extends Service {
 
         if (currentLesson != null) {
             int secondsLeft = Math.max(0, currentLesson.endMin * 60 - nowSec);
+            int minutesLeft = Math.max(1, (secondsLeft + 59) / 60);
+            String dur = formatDuration(minutesLeft);
             String title = currentLesson.title.isEmpty() ? "Пара" : currentLesson.title;
             String room = currentLesson.room;
 
             state.kind = ScheduleState.LESSON;
             state.key = "lesson:" + currentLesson.startMin + ":" + currentLesson.title;
             state.title = title;
-            state.text = "До конца пары: " + formatClock(secondsLeft) + (room.isEmpty() ? "" : " · " + room);
+            state.text = "До конца пары: " + dur + (room.isEmpty() ? "" : " · " + room);
             state.leftTitle = title;
             state.leftSub = room.isEmpty() ? "Пара" : room;
             state.rightLabel = "до конца";
-            state.capsule = formatClock(secondsLeft);
+            state.capsule = dur;
             state.targetEpoch = getEpochForTodayMinute(currentLesson.endMin);
             return state;
         }
@@ -348,18 +410,20 @@ public class ClassTimerService extends Service {
             if (startMode == START_MODE_ONLY_IN_CLASS) return state;
             if (startMode > 0 && secondsToStart > (long) startMode * 3600) return state;
 
+            int minutesToStart = Math.max(1, (secondsToStart + 59) / 60);
+            String dur = formatDuration(minutesToStart);
             String nextTitle = nextLesson.title.isEmpty() ? "Следующая пара" : nextLesson.title;
             String room = nextLesson.room;
 
             state.kind = ScheduleState.BREAK;
             state.key = "break:" + nextLesson.startMin + ":" + nextLesson.title;
             state.title = "Перемена";
-            state.text = "До начала: " + formatClock(secondsToStart)
+            state.text = "До начала: " + dur
                     + (room.isEmpty() ? "" : " · " + room);
             state.leftTitle = "Перемена";
             state.leftSub = nextTitle;
             state.rightLabel = "до начала";
-            state.capsule = formatClock(secondsToStart);
+            state.capsule = dur;
             state.targetEpoch = getEpochForTodayMinute(nextLesson.startMin);
             return state;
         }
@@ -390,56 +454,29 @@ public class ClassTimerService extends Service {
     }
 
     private void postIsland(ScheduleState state, boolean force) {
-        boolean sameState = state.key.equals(lastIslandKey);
-        if (sameState && !force
-                && SystemClock.elapsedRealtime() - lastIslandPostAt < MIN_ISLAND_POST_GAP_MS) {
+        if (!force && !isScreenInteractive() && Boolean.TRUE.equals(islandVisible)) {
+            return;
+        }
+        boolean sameState = state.key.equals(lastIslandKey) && state.capsule.equals(lastIslandCapsule);
+        if (sameState && !force) {
             return;
         }
 
         // OriginOS 7 у сторонних приложений подхватывает островок при
-        // создании уведомления. operation=1 оставлял на экране старый
-        // текст, поэтому каждый тик отправляем как создание (0).
+        // создании уведомления (operation=0), но обновляем его только при
+        // смене минуты или состояния и только при включённом экране.
         int operation = 0;
         startForegroundWithNotification(buildIslandNotification(state, operation));
 
         boolean wasVisible = Boolean.TRUE.equals(islandVisible);
         lastIslandKey = state.key;
-        lastIslandPostAt = SystemClock.elapsedRealtime();
+        lastIslandCapsule = state.capsule;
         islandVisible = true;
-        // Пока идёт пара, процесс должен просыпаться каждую секунду:
-        // иначе OriginOS замораживает handler и секунды «зависают».
-        acquireWakeLock();
         if (!wasVisible) {
             getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
                     .edit()
                     .putBoolean(KEY_ISLAND_ACTIVE, true)
                     .apply();
-        }
-    }
-
-    private void acquireWakeLock() {
-        try {
-            if (wakeLock == null) {
-                PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
-                if (pm == null) return;
-                wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "vsu:class-timer-island");
-                wakeLock.setReferenceCounted(false);
-            }
-            if (!wakeLock.isHeld()) {
-                wakeLock.acquire(2 * 60 * 60 * 1000L);
-            }
-        } catch (Exception e) {
-            Log.w(TAG, "Failed to acquire wake lock", e);
-        }
-    }
-
-    private void releaseWakeLock() {
-        try {
-            if (wakeLock != null && wakeLock.isHeld()) {
-                wakeLock.release();
-            }
-        } catch (Exception e) {
-            Log.w(TAG, "Failed to release wake lock", e);
         }
     }
 
@@ -554,7 +591,7 @@ public class ClassTimerService extends Service {
         if (!posted) {
             islandVisible = false;
             lastIslandKey = null;
-            releaseWakeLock();
+            lastIslandCapsule = null;
             return false;
         }
 
@@ -587,7 +624,7 @@ public class ClassTimerService extends Service {
                 .apply();
         islandVisible = false;
         lastIslandKey = null;
-        releaseWakeLock();
+        lastIslandCapsule = null;
         return true;
     }
 
